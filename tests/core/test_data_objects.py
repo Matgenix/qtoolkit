@@ -719,16 +719,13 @@ class TestQCloudResources:
                 QCloudResources(**{name: bad_value})
 
     def test_shared_base_fields(self):
-        assert [f.name for f in fields(BaseQResources)] == ["queue_name", "job_name"]
+        base = ["queue_name", "job_name", "time_limit", "scheduler_kwargs"]
+        assert [f.name for f in fields(BaseQResources)] == base
         for cls in (QResources, QCloudResources):
-            names = [f.name for f in fields(cls)]
-            assert names[:2] == ["queue_name", "job_name"]
-            assert names[-1] == "scheduler_kwargs"
-            assert "time_limit" in names
-        # The positional arguments of QResources keep their order.
-        res = QResources("debug", "relax", 2000, None, 4)
-        assert (res.queue_name, res.job_name) == ("debug", "relax")
-        assert (res.memory_per_thread, res.processes) == (2000, 4)
+            assert [f.name for f in fields(cls)][:4] == base
+            # All fields are keyword-only.
+            with pytest.raises(TypeError):
+                cls("debug")
 
     @pytest.mark.skipif(monty is None, reason="monty is not installed")
     def test_msonable(self, test_utils):

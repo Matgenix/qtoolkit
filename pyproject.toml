@@ -16,7 +16,6 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
@@ -25,7 +24,7 @@ classifiers = [
     "Topic :: Other/Nonlisted Topic",
     "Topic :: Scientific/Engineering",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = []
 
 [project.optional-dependencies]
@@ -51,7 +50,7 @@ docs = [
 ]
 strict = []
 remote = ["fabric>=3.1.0"]
-msonable = ["monty>=2023.9.5"]
+msonable = ["monty>=2024.3.31"]
 
 [project.urls]
 homepage = "https://matgenix.github.io/qtoolkit/"
