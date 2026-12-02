@@ -126,16 +126,10 @@ class ProcessPlacement(QTKEnum):
     EVENLY_DISTRIBUTED = "EVENLY_DISTRIBUTED"
 
 
-@dataclass
+@dataclass(kw_only=True)
 class BaseQResources(QTKObject):
-    """Base class for the resources of a job.
-
-    It holds the fields that come first in all the subclasses. Subclasses also
-    define ``time_limit`` (in seconds) and ``scheduler_kwargs``. These are
-    declared in each subclass because dataclass fields of a base class come
-    first, and moving them here would change the order of the positional
-    arguments of :class:`QResources`.
-    """
+    """Base class for the resources of a job, with the fields shared by all
+    the subclasses. All fields are keyword-only."""
 
     queue_name: str | None = None
     """Name of the queue to submit the job to."""
@@ -143,8 +137,14 @@ class BaseQResources(QTKObject):
     job_name: str | None = None
     """Name of the job."""
 
+    time_limit: int | None = None
+    """Time limit for the job in seconds."""
 
-@dataclass
+    scheduler_kwargs: dict | None = None
+    """Additional keyword arguments to be passed to the scheduler IO."""
+
+
+@dataclass(kw_only=True)
 class QResources(BaseQResources):
     """Data defining resources for a given job (submitted or to be submitted)."""
 
@@ -165,9 +165,6 @@ class QResources(BaseQResources):
 
     gpus_per_job: int | None = None
     """Number of GPUs per job."""
-
-    time_limit: int | None = None
-    """Time limit for the job. In seconds"""
 
     account: str | None = None
     """Account to charge the job to."""
@@ -198,9 +195,6 @@ class QResources(BaseQResources):
 
     njobs: int | None = None
     """Number of jobs in a job array."""
-
-    scheduler_kwargs: dict | None = None
-    """Additional keyword arguments to be passed to the scheduler IO."""
 
     def __post_init__(self):
         if self.process_placement is None:
@@ -387,7 +381,7 @@ class QResources(BaseQResources):
         return [nodes, processes, processes_per_node]
 
 
-@dataclass
+@dataclass(kw_only=True)
 class QCloudResources(BaseQResources):
     """Data defining resources for a job submitted to a cloud scheduler.
 
@@ -403,9 +397,6 @@ class QCloudResources(BaseQResources):
     gpus: int | None = None
     """Number of GPUs requested for the job."""
 
-    time_limit: int | None = None
-    """Time limit for the job in seconds."""
-
     max_retries: int | None = None
     """Maximum number of retries of a failed job. 0 means no retries. ``None``
     leaves the default of the backend, for example the retry strategy of an
@@ -414,9 +405,6 @@ class QCloudResources(BaseQResources):
 
     environment: dict[str, str] | None = None
     """Environment variables passed to the job container."""
-
-    scheduler_kwargs: dict | None = None
-    """Additional keyword arguments to be passed to the scheduler IO."""
 
     def __post_init__(self) -> None:
         if self.vcpus is not None and self.vcpus <= 0:
