@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import abc
-from typing import Any
+import re
+import uuid
+from typing import TYPE_CHECKING, Any
 
 from qtoolkit.core.base import BaseScheduler
 from qtoolkit.core.data_objects import (
@@ -13,6 +15,52 @@ from qtoolkit.core.data_objects import (
     SubmissionResult,
 )
 from qtoolkit.core.exceptions import UnsupportedResourcesError
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping
+
+
+def generate_job_id(name: str) -> str:
+    """Return a new job ID that starts with ``name``.
+
+    The ID has at most 63 characters, starts with a lowercase letter, and
+    contains only lowercase letters, digits, and hyphens. Other characters of
+    ``name`` are replaced with ``-``, and a random suffix is added.
+    """
+    name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    if not name[:1].isalpha():
+        name = f"job-{name}"
+    return f"{name[:50].rstrip('-')}-{uuid.uuid4().hex[:12]}"
+
+
+def merge_job(
+    base: dict[str, Any], extra: dict[str, Any], list_keys: Mapping[str, str | None]
+) -> dict[str, Any]:
+    """Merge the job ``extra`` into the job ``base``.
+
+    Dicts are merged key by key. ``list_keys`` has the names of the lists that
+    are merged. If the value is a key of the list items, the items of ``extra``
+    replace the items of ``base`` with the same value of that key, and the
+    others are added. If the value is ``None``, the lists are merged if both
+    have a single item. Other values of ``extra`` replace those of ``base``.
+    """
+    merged = dict(base)
+    for key, value in extra.items():
+        old = merged.get(key)
+        if isinstance(old, dict) and isinstance(value, dict):
+            merged[key] = merge_job(old, value, list_keys)
+        elif key in list_keys and isinstance(old, list) and isinstance(value, list):
+            item_key = list_keys[key]
+            if item_key is not None:
+                items = {item.get(item_key): item for item in old + value}
+                merged[key] = list(items.values())
+            elif len(old) == len(value) == 1:
+                merged[key] = [merge_job(old[0], value[0], list_keys)]
+            else:
+                merged[key] = value
+        else:
+            merged[key] = value
+    return merged
 
 
 class BaseAPISchedulerIO(BaseScheduler):
