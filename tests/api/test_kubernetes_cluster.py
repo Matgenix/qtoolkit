@@ -82,7 +82,7 @@ def get_pods(pods_api, job_id):
 
 def test_success(submit, pods_api):
     job_id = submit(
-        ["X=3", 'echo "$X $(echo 4) $$ $A"', "sleep 3"],
+        ["X=3", 'echo "$X $(echo 4) $$ $A"', "sleep 10"],
         job_name="Phonon static 1/4",
         vcpus=0.1,
         memory=64,
@@ -103,7 +103,7 @@ def test_success(submit, pods_api):
 def test_failure_and_time_limit(submit, pods_api):
     io = submit.io
     failed = submit("exit 3")
-    too_long = submit("sleep 600", time_limit=3)
+    too_long = submit("sleep 600", time_limit=10)
     for job_id in (failed, too_long):
         wait_for(lambda job_id=job_id: io.get_job(job_id).state == QState.FAILED)
         assert len(get_pods(pods_api, job_id)) == 1

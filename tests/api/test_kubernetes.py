@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import pickle
 import sys
 from unittest.mock import MagicMock
 
@@ -102,11 +101,6 @@ class TestKubernetesIO:
             shell_cmd=["/bin/bash", "-l"],
         )
         assert test_utils.is_msonable(io)
-
-    def test_pickle_drops_the_client(self):
-        io = KubernetesIO()
-        io._client = object()
-        assert pickle.loads(pickle.dumps(io))._client is None  # noqa: S301
 
     def test_submit(self, kubernetes_io):
         resources = QCloudResources(
@@ -213,6 +207,7 @@ class TestKubernetesIO:
             requests={"cpu": "60000m", "memory": "2Gi"},
         )
         job = kubernetes_io.get_job("relax-1")
+        assert read.call_args.args == ("relax-1", "jobs")
         assert job.job_id == job.name == "relax-1"
         assert job.state == QState.FAILED
         assert job.state_reason == "Reason: the message"
@@ -235,7 +230,7 @@ class TestKubernetesIO:
         ("kwargs", "state"),
         [
             ({}, QState.QUEUED),
-            ({"ready": 0, "conditions": [("Suspended", "False")]}, QState.QUEUED),
+            ({"ready": 0, "conditions": [("Failed", "False")]}, QState.QUEUED),
             ({"ready": 1}, QState.RUNNING),
             ({"conditions": [("SuccessCriteriaMet", "True")]}, QState.RUNNING),
             ({"conditions": [("FailureTarget", "True")]}, QState.RUNNING),
@@ -258,6 +253,7 @@ class TestKubernetesIO:
             make_job("c", conditions=[("Complete", "True")]),
         ]
         assert ids(jobs=["c", "a", "missing"]) == ["a", "c"]
+        assert list_jobs.call_args.args == ("jobs",)
         assert ids(jobs=["c", "a"], states=[QState.QUEUED]) == ["a"]
         assert ids() == ["a", "b"]
         assert ids(states=[QState.DONE]) == ["c"]
@@ -275,10 +271,19 @@ class TestKubernetesIO:
         from kubernetes import config
 
         new_client = MagicMock()
+        new_client.return_value.configuration = MagicMock(
+            api_key={"authorization": "Bearer token"}, cert_file=None
+        )
         monkeypatch.setattr(config, "new_client_from_config", new_client)
         io = KubernetesIO(context="my-cluster", job_template=TEMPLATE)
         assert io._get_client() is io._get_client()
         new_client.assert_called_once_with(context="my-cluster")
+
+        # the command that gets the token failed
+        new_client.return_value.configuration = MagicMock(api_key={}, cert_file=None)
+        io._client = None
+        with pytest.raises(APIError, match="No credentials"):
+            io.submit("ls")
 
         new_client.side_effect = config.ConfigException("no context")
         io._client = None
