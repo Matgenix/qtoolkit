@@ -80,7 +80,7 @@ class KubernetesIO(BaseAPISchedulerIO):
             }
         }
 
-    The client uses the kubeconfig file set in ``KUBECONFIG``, or
+    The client uses the kubeconfig files set in ``KUBECONFIG``, or
     ``~/.kube/config``.
 
     The job ID is the name of the Job. It is the job name, changed to the format
@@ -91,9 +91,11 @@ class KubernetesIO(BaseAPISchedulerIO):
 
     ``vcpus`` is the CPU request of the container, without a limit. ``memory`` is
     its request and its limit. ``gpus`` is the limit of ``nvidia.com/gpu``.
-    ``time_limit`` is the ``activeDeadlineSeconds`` of the pod, which does not
-    count the time spent waiting for a node. ``max_retries`` is the
-    ``backoffLimit`` of the Job.
+    ``time_limit`` is the ``activeDeadlineSeconds`` of the pod. It includes the
+    download of the image, but not the time spent waiting for a node. With the
+    ``restartPolicy`` ``Never``, each retry has the full time limit.
+    ``max_retries`` is the ``backoffLimit`` of the Job. If it is not set here or
+    in the template, Kubernetes uses 6 retries.
 
     :meth:`cancel` deletes the Job and its pod.
 
@@ -103,10 +105,13 @@ class KubernetesIO(BaseAPISchedulerIO):
         Namespace of the jobs.
     job_template
         The options of all jobs, in the JSON format of the ``Job`` resource. See
-        https://kubernetes.io/docs/reference/kubernetes-api/workload-resources/job-v1/.
-        It must have one container.
+        https://kubernetes.io/docs/reference/kubernetes-api/batch/job-v1/.
+        It must have one container and the ``restartPolicy`` ``Never`` or
+        ``OnFailure``.
     context
-        Context of the kubeconfig file. ``None`` uses its current context.
+        Context of the kubeconfig. ``None`` uses the current context. Set it if
+        ``KUBECONFIG`` has several files, since the current context then depends
+        on the version of the client.
     default_job_name
         Job name used when none is provided in ``options``.
     shell_cmd
@@ -136,7 +141,7 @@ class KubernetesIO(BaseAPISchedulerIO):
         Raises
         ------
         APIError
-            If the kubeconfig file or the context is not found.
+            If the kubeconfig file, the context, or the credentials are not found.
         """
         try:
             from kubernetes import client, config
@@ -147,11 +152,14 @@ class KubernetesIO(BaseAPISchedulerIO):
             )
             raise ImportError(msg) from exc
         try:
-            return client.BatchV1Api(
-                config.new_client_from_config(context=self.context)
-            )
+            api_client = config.new_client_from_config(context=self.context)
         except config.ConfigException as exc:
             raise APIError(f"Failed to create the Kubernetes client: {exc}") from exc
+        # If the command that gets the token fails, new_client_from_config only
+        # logs the error.
+        if not (api_client.configuration.api_key or api_client.configuration.cert_file):
+            raise APIError("No credentials found for the Kubernetes cluster.")
+        return client.BatchV1Api(api_client)
 
     @property
     def supported_qresources_keys(self) -> list[str]:
