@@ -7,7 +7,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from qtoolkit.api import GCPBatchIO, GCPBatchState, api_scheduler_mapping
-from qtoolkit.api.gcp_batch import generate_job_id
+from qtoolkit.api.base import generate_job_id
 from qtoolkit.core.data_objects import (
     CancelStatus,
     QCloudResources,

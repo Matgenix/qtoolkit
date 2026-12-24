@@ -39,6 +39,7 @@ tests = [
 ]
 aws = ["boto3 >= 1.35.0"]
 gcp = ["google-cloud-batch >= 0.17.34"]
+kubernetes = ["kubernetes >= 29.0.0"]
 maintain = ["git-changelog>=0.6"]
 docs = [
     "ipython >= 7.0, != 8.1.0 ",

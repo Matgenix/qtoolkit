@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import json
-import re
-import uuid
 from typing import Any, cast
 
-from qtoolkit.api.base import BaseAPISchedulerIO
+from qtoolkit.api.base import BaseAPISchedulerIO, generate_job_id, merge_job
 from qtoolkit.core.data_objects import (
     BaseQResources,
     CancelResult,
@@ -71,45 +69,7 @@ _STATUS_MAPPING = {
 }
 
 # Lists of a job whose single items are merged instead of replaced.
-_MERGED_LISTS = ("taskGroups", "runnables", "instances")
-
-
-def generate_job_id(name: str) -> str:
-    """Return a new Google Cloud Batch job ID that starts with ``name``.
-
-    Job IDs are unique in a project and region, have at most 63 characters,
-    start with a lowercase letter, and contain only lowercase letters, digits,
-    and hyphens. Other characters of ``name`` are replaced with ``-``, and a
-    random suffix is added.
-    """
-    name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    if not name[:1].isalpha():
-        name = f"job-{name}"
-    return f"{name[:50].rstrip('-')}-{uuid.uuid4().hex[:12]}"
-
-
-def _merge_job(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
-    """Merge the job ``extra`` into the job ``base``.
-
-    Dicts are merged key by key. ``taskGroups``, ``runnables``, and
-    ``instances`` are merged if both lists have a single item. Other values of
-    ``extra`` replace those of ``base``.
-    """
-    merged = dict(base)
-    for key, value in extra.items():
-        old = merged.get(key)
-        if isinstance(old, dict) and isinstance(value, dict):
-            merged[key] = _merge_job(old, value)
-        elif (
-            key in _MERGED_LISTS
-            and isinstance(old, list)
-            and isinstance(value, list)
-            and len(old) == len(value) == 1
-        ):
-            merged[key] = [_merge_job(old[0], value[0])]
-        else:
-            merged[key] = value
-    return merged
+_LIST_KEYS = {"taskGroups": None, "runnables": None, "instances": None}
 
 
 class GCPBatchIO(BaseAPISchedulerIO):
@@ -134,8 +94,8 @@ class GCPBatchIO(BaseAPISchedulerIO):
     https://cloud.google.com/docs/authentication/application-default-credentials.
 
     The job ID is the job name, changed to the format of
-    :func:`generate_job_id`, with a random suffix. A ``jobId`` in the options is
-    used as the job name.
+    :func:`~qtoolkit.api.base.generate_job_id`, with a random suffix. A
+    ``jobId`` in the options is used as the job name.
 
     :meth:`submit` with ``commands=None`` does not set the container command,
     so the job runs the ``commands`` of the template or of the image.
@@ -240,12 +200,12 @@ class GCPBatchIO(BaseAPISchedulerIO):
         if task_spec:
             payload["taskGroups"] = [{"taskSpec": task_spec}]
 
-        return _merge_job(payload, resources.scheduler_kwargs)
+        return merge_job(payload, resources.scheduler_kwargs, _LIST_KEYS)
 
     def _submit(
         self, commands: str | list[str] | None, options: dict
     ) -> SubmissionResult:
-        payload = _merge_job(self.job_template, options)
+        payload = merge_job(self.job_template, options, _LIST_KEYS)
         job_id = generate_job_id(payload.pop("jobId", None) or self.default_job_name)
 
         task_groups = payload.get("taskGroups") or []
@@ -261,8 +221,10 @@ class GCPBatchIO(BaseAPISchedulerIO):
             )
         if commands is not None:
             command = {"container": {"commands": self.format_command(commands)}}
-            payload = _merge_job(
-                payload, {"taskGroups": [{"taskSpec": {"runnables": [command]}}]}
+            payload = merge_job(
+                payload,
+                {"taskGroups": [{"taskSpec": {"runnables": [command]}}]},
+                _LIST_KEYS,
             )
 
         client = self._get_client()
