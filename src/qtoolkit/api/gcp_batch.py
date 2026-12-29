@@ -22,10 +22,14 @@ from qtoolkit.core.exceptions import APIError
 
 try:
     from google.api_core.exceptions import (
+        AlreadyExists,
+        Cancelled,
+        ClientError,
         FailedPrecondition,
         GoogleAPIError,
         InvalidArgument,
         NotFound,
+        ServerError,
     )
     from google.auth.exceptions import GoogleAuthError
 
@@ -37,9 +41,16 @@ try:
         InvalidArgument,
         NotFound,
     )
+    # With these errors of a submission, the job may have been created.
+    _JOB_MAY_EXIST_ERRORS: tuple[type[Exception], ...] = (
+        AlreadyExists,
+        Cancelled,
+        ServerError,
+    )
 except ModuleNotFoundError:
     _GCP_ERRORS = ()
     _REJECTED_ERRORS = ()
+    _JOB_MAY_EXIST_ERRORS = ()
 
 
 class GCPBatchState(QSubState):
@@ -269,13 +280,30 @@ class GCPBatchIO(BaseAPISchedulerIO):
         from google.cloud import batch_v1
         from google.protobuf.json_format import ParseError  # type: ignore
 
+        # If the answer is lost, create_job raises the same error as without a
+        # connection or with expired credentials. This request finds the last two
+        # before the job is sent.
+        try:
+            client.get_job(name=f"{self._parent}/jobs/{job_id}", retry=None)
+        except ClientError:
+            pass  # Google Cloud answered, for example that there is no such job.
+        except _GCP_ERRORS as exc:
+            raise APIError(
+                f"Failed to submit the Google Cloud Batch job: {exc}"
+            ) from exc
+
         try:
             job = batch_v1.Job.from_json(json.dumps(payload))
             client.create_job(parent=self._parent, job=job, job_id=job_id)
         except (ParseError, *_REJECTED_ERRORS) as exc:
             return SubmissionResult(status=SubmissionStatus("FAILED"), stderr=str(exc))
+        except _JOB_MAY_EXIST_ERRORS as exc:
+            return SubmissionResult(
+                job_id=job_id,
+                status=SubmissionStatus("JOB_ID_UNKNOWN"),
+                stderr=str(exc),
+            )
         except _GCP_ERRORS as exc:
-            # The job may have been created, so a retry could duplicate it.
             raise APIError(
                 f"Failed to submit the Google Cloud Batch job: {exc}"
             ) from exc

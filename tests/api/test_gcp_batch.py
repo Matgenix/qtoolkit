@@ -50,10 +50,13 @@ TEMPLATE = {
 def batch_io():
     """A GCPBatchIO with a mock client. The jobs are google-cloud-batch objects."""
     pytest.importorskip("google.cloud.batch_v1")
+    from google.api_core.exceptions import NotFound
+
     io = GCPBatchIO(
         project_id="my-project", region="us-central1", job_template=TEMPLATE
     )
     io._client = MagicMock()
+    io._client.get_job.side_effect = NotFound("no job")
     return io
 
 
@@ -201,17 +204,47 @@ class TestGCPBatchIO:
         batch_io._client.create_job.assert_not_called()
 
     def test_submit_errors(self, batch_io):
-        from google.api_core.exceptions import InvalidArgument, ServiceUnavailable
+        from google.api_core.exceptions import (
+            AlreadyExists,
+            Cancelled,
+            InvalidArgument,
+            PermissionDenied,
+            ServiceUnavailable,
+            TooManyRequests,
+        )
 
-        batch_io._client.create_job.side_effect = InvalidArgument("bad machine type")
+        create_job = batch_io._client.create_job
+        create_job.side_effect = InvalidArgument("bad machine type")
         result = batch_io.submit("ls")
         assert result.status == SubmissionStatus.FAILED
         assert result.job_id is None
         assert "bad machine type" in result.stderr
 
-        batch_io._client.create_job.side_effect = ServiceUnavailable("try later")
+        # the job may have been created
+        for error in (AlreadyExists, Cancelled, ServiceUnavailable):
+            create_job.side_effect = error("connection lost")
+            result = batch_io.submit("ls")
+            assert result.status == SubmissionStatus.JOB_ID_UNKNOWN
+            assert result.job_id == create_job.call_args.kwargs["job_id"]
+            assert "connection lost" in result.stderr
+
+        create_job.side_effect = TooManyRequests("try later")
         with pytest.raises(APIError, match="try later"):
             batch_io.submit("ls")
+
+        # without a connection the job is not sent
+        create_job.reset_mock()
+        batch_io._client.get_job.side_effect = ServiceUnavailable("no connection")
+        with pytest.raises(APIError, match="no connection"):
+            batch_io.submit("ls")
+        create_job.assert_not_called()
+        # the default retry waits 60 s
+        assert batch_io._client.get_job.call_args.kwargs["retry"] is None
+
+        # with an answer to get_job there is a connection
+        create_job.side_effect = None
+        batch_io._client.get_job.side_effect = PermissionDenied("not allowed")
+        assert batch_io.submit("ls").status == SubmissionStatus.SUCCESSFUL
 
     def test_cancel(self, batch_io):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
@@ -229,6 +262,7 @@ class TestGCPBatchIO:
     def test_get_job(self, batch_io):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
 
+        batch_io._client.get_job.side_effect = None
         batch_io._client.get_job.return_value = make_job(
             "FAILED",
             events=[(20, "failed with exit code 1"), (10, "scheduled")],
