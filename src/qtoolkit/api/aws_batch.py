@@ -21,7 +21,14 @@ from qtoolkit.core.data_objects import (
 from qtoolkit.core.exceptions import APIError
 
 try:
-    from botocore.exceptions import BotoCoreError, ClientError, ParamValidationError
+    from botocore.exceptions import (
+        BotoCoreError,
+        ClientError,
+        HTTPClientError,
+        ParamValidationError,
+        ProxyConnectionError,
+        SSLError,
+    )
 
     _BOTO_ERRORS: tuple[type[Exception], ...] = (BotoCoreError, ClientError)
 except ModuleNotFoundError:
@@ -90,6 +97,30 @@ def _is_rejected(exc: Exception) -> bool:
     if isinstance(exc, ClientError):
         return exc.response.get("Error", {}).get("Code") == "ClientException"
     return False
+
+
+def _job_may_exist(exc: Exception) -> bool:
+    """Return whether a failed submission may have created the job.
+
+    This is the case for server errors and if the connection was lost after
+    the request was sent, for example with a read timeout. SSL and proxy errors
+    also count, since they can come before or after the request was sent.
+    """
+    if isinstance(exc, ClientError):
+        return exc.response["ResponseMetadata"]["HTTPStatusCode"] >= 500
+    return isinstance(exc, (HTTPClientError, ProxyConnectionError, SSLError))
+
+
+def _stop_unsafe_retry(
+    response: tuple[Any, dict] | None, caught_exception: Exception | None, **kwargs: Any
+) -> None:
+    """Raise the error of a submission that botocore must not repeat.
+
+    AWS Batch does not recognize a repeated submission and creates a second job.
+    """
+    exc = caught_exception or ClientError(response[1], "SubmitJob")
+    if _job_may_exist(exc):
+        raise exc
 
 
 def sanitize_job_name(name: str) -> str:
@@ -251,9 +282,13 @@ class AWSBatchIO(BaseAPISchedulerIO):
             session = boto3.Session(
                 region_name=self.region_name, profile_name=self.profile_name
             )
-            return session.client("batch", **kwargs)
+            client = session.client("batch", **kwargs)
         except _BOTO_ERRORS as exc:
             raise APIError(f"Failed to create the AWS Batch client: {exc}") from exc
+        client.meta.events.register_first(
+            "needs-retry.batch.SubmitJob", _stop_unsafe_retry
+        )
+        return client
 
     @property
     def supported_qresources_keys(self) -> list[str]:
@@ -376,13 +411,13 @@ class AWSBatchIO(BaseAPISchedulerIO):
         try:
             response = client.submit_job(**payload)
         except _BOTO_ERRORS as exc:
-            if not _is_rejected(exc):
-                # The job may have been created, so a retry could duplicate it.
+            if _job_may_exist(exc):
+                status = SubmissionStatus("JOB_ID_UNKNOWN")
+            elif _is_rejected(exc):
+                status = SubmissionStatus("FAILED")
+            else:
                 raise APIError(f"Failed to submit the AWS Batch job: {exc}") from exc
-            return SubmissionResult(
-                status=SubmissionStatus("FAILED"),
-                stderr=str(exc),
-            )
+            return SubmissionResult(status=status, stderr=str(exc))
 
         job_id = response.get("jobId")
         if not job_id:

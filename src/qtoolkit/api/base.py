@@ -20,10 +20,11 @@ class BaseAPISchedulerIO(BaseScheduler):
 
     If the scheduler rejects a request, for example because of an invalid
     parameter, :meth:`submit` and :meth:`cancel` return a result with status
-    ``FAILED``. Errors that do not say whether the request was accepted or
-    that may go away on a retry, such as connection errors, timeouts,
-    throttling, server errors, and missing credentials, raise
-    :class:`~qtoolkit.core.exceptions.APIError`. :meth:`get_job` and
+    ``FAILED``. If the job may have been created although the request failed,
+    for example after a read timeout, :meth:`submit` returns the status
+    ``JOB_ID_UNKNOWN``, since a new submission could create a second job. Other
+    failed requests, for example because of throttling or missing credentials,
+    raise :class:`~qtoolkit.core.exceptions.APIError`. :meth:`get_job` and
     :meth:`get_jobs_list` raise ``APIError`` for all failed requests.
 
     The API client is created on first use by :meth:`_create_client` and is
