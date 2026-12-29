@@ -175,7 +175,13 @@ class TestKubernetesIO:
         kubernetes_io._client.create_namespaced_job.assert_not_called()
 
     def test_submit_errors(self, kubernetes_io):
-        from urllib3.exceptions import ProtocolError
+        from urllib3.exceptions import (
+            MaxRetryError,
+            NewConnectionError,
+            ProtocolError,
+            ProxyError,
+            SSLError,
+        )
 
         create = kubernetes_io._client.create_namespaced_job
         for exc in (api_error(422), api_error(404), ValueError("error in a field")):
@@ -184,7 +190,21 @@ class TestKubernetesIO:
             assert result.status == SubmissionStatus.FAILED
             assert result.job_id is None
             assert "error" in result.stderr
-        for exc in (api_error(401), api_error(500), ProtocolError("error")):
+        # the job may have been created
+        for exc in (
+            api_error(409),
+            api_error(500),
+            ProtocolError("error"),
+            MaxRetryError(None, "url", ProxyError("error", None)),
+            MaxRetryError(None, "url", SSLError("error")),
+        ):
+            create.side_effect = exc
+            result = kubernetes_io.submit("ls")
+            assert result.status == SubmissionStatus.JOB_ID_UNKNOWN
+            assert result.job_id == create.call_args.args[1]["metadata"]["name"]
+            assert "error" in result.stderr
+        no_connection = NewConnectionError(None, "error")
+        for exc in (api_error(401), MaxRetryError(None, "url", no_connection)):
             create.side_effect = exc
             with pytest.raises(APIError, match="error"):
                 kubernetes_io.submit("ls")
@@ -270,22 +290,25 @@ class TestKubernetesIO:
         pytest.importorskip("kubernetes")
         from kubernetes import config
 
-        new_client = MagicMock()
-        new_client.return_value.configuration = MagicMock(
-            api_key={"authorization": "Bearer token"}, cert_file=None
-        )
-        monkeypatch.setattr(config, "new_client_from_config", new_client)
+        def set_token(context, client_configuration):
+            client_configuration.api_key = {"authorization": "Bearer token"}
+
+        load_config = MagicMock(side_effect=set_token)
+        monkeypatch.setattr(config, "load_kube_config", load_config)
         io = KubernetesIO(context="my-cluster", job_template=TEMPLATE)
         assert io._get_client() is io._get_client()
-        new_client.assert_called_once_with(context="my-cluster")
+        load_config.assert_called_once()
+        assert load_config.call_args.kwargs["context"] == "my-cluster"
+        # a request that may have created a job is not sent again
+        assert io._client.api_client.configuration.retries.other == 0
 
         # the command that gets the token failed
-        new_client.return_value.configuration = MagicMock(api_key={}, cert_file=None)
+        load_config.side_effect = None
         io._client = None
         with pytest.raises(APIError, match="No credentials"):
             io.submit("ls")
 
-        new_client.side_effect = config.ConfigException("no context")
+        load_config.side_effect = config.ConfigException("no context")
         io._client = None
         with pytest.raises(APIError, match="no context"):
             io.submit("ls")

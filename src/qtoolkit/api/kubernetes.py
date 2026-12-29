@@ -18,7 +18,7 @@ from qtoolkit.core.exceptions import APIError
 
 try:
     from kubernetes.client.exceptions import ApiException
-    from urllib3.exceptions import HTTPError
+    from urllib3.exceptions import ConnectTimeoutError, HTTPError
 
     # Recent versions of the client raise a ValueError if a job has a wrong format.
     _KUBERNETES_ERRORS: tuple[type[Exception], ...] = (
@@ -51,6 +51,20 @@ def _is_rejected(exc: Exception) -> bool:
         404,
         422,
     )
+
+
+def _job_may_exist(exc: Any) -> bool:
+    """Return whether a failed submission may have created the job.
+
+    This is the case for server errors and if the connection was lost after the
+    request was sent. SSL and proxy errors also count, since they can come before
+    or after that. The status is 409 if a proxy sent the request again and the
+    first one had created the job.
+    """
+    if isinstance(exc, HTTPError):
+        # If the connection failed, the client raises a MaxRetryError with this reason.
+        return not isinstance(getattr(exc, "reason", None), ConnectTimeoutError)
+    return exc.status == 409 or exc.status >= 500
 
 
 def _escape(value: str) -> str:
@@ -145,21 +159,28 @@ class KubernetesIO(BaseAPISchedulerIO):
         """
         try:
             from kubernetes import client, config
+            from urllib3.util import Retry
         except ImportError as exc:
             msg = (
                 "KubernetesIO needs the kubernetes package. Install it with "
                 "'pip install qtoolkit[kubernetes]'."
             )
             raise ImportError(msg) from exc
+        configuration = client.Configuration()
+        # By default, a request is sent again after SSL and proxy errors. The second
+        # answer then hides that the first request may have created the job.
+        configuration.retries = Retry(3, other=0)
         try:
-            api_client = config.new_client_from_config(context=self.context)
+            config.load_kube_config(
+                context=self.context, client_configuration=configuration
+            )
         except config.ConfigException as exc:
             raise APIError(f"Failed to create the Kubernetes client: {exc}") from exc
-        # If the command that gets the token fails, new_client_from_config only
-        # logs the error.
-        if not (api_client.configuration.api_key or api_client.configuration.cert_file):
+        # If the command that gets the token fails, load_kube_config only logs the
+        # error.
+        if not (configuration.api_key or configuration.cert_file):
             raise APIError("No credentials found for the Kubernetes cluster.")
-        return client.BatchV1Api(api_client)
+        return client.BatchV1Api(client.ApiClient(configuration))
 
     @property
     def supported_qresources_keys(self) -> list[str]:
@@ -251,7 +272,12 @@ class KubernetesIO(BaseAPISchedulerIO):
                 return SubmissionResult(
                     status=SubmissionStatus("FAILED"), stderr=str(exc)
                 )
-            # The job may have been created, so a retry could duplicate it.
+            if _job_may_exist(exc):
+                return SubmissionResult(
+                    job_id=job_id,
+                    status=SubmissionStatus("JOB_ID_UNKNOWN"),
+                    stderr=str(exc),
+                )
             raise APIError(f"Failed to submit the Kubernetes Job: {exc}") from exc
         return SubmissionResult(job_id=job_id, status=SubmissionStatus("SUCCESSFUL"))
 
