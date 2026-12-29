@@ -496,26 +496,32 @@ class TestAWSBatchIO:
             "credentials",
             "connection",
             "timeout",
+            "ssl",
+            "proxy",
         ],
     )
     def test_boto_errors_mapped_across_operations(self, error_kind):
         botocore_exc = pytest.importorskip("botocore.exceptions")
 
-        def client_error(code):
-            return botocore_exc.ClientError(
-                {"Error": {"Code": code, "Message": "msg"}}, "SubmitJob"
-            )
+        def client_error(code, http_status):
+            response = {
+                "Error": {"Code": code, "Message": "msg"},
+                "ResponseMetadata": {"HTTPStatusCode": http_status},
+            }
+            return botocore_exc.ClientError(response, "SubmitJob")
 
         err = {
-            "rejected": lambda: client_error("ClientException"),
+            "rejected": lambda: client_error("ClientException", 400),
             "param": lambda: botocore_exc.ParamValidationError(report="bad"),
-            "server": lambda: client_error("ServerException"),
-            "throttled": lambda: client_error("TooManyRequestsException"),
+            "server": lambda: client_error("ServerException", 500),
+            "throttled": lambda: client_error("TooManyRequestsException", 429),
             "credentials": botocore_exc.NoCredentialsError,
             "connection": lambda: botocore_exc.EndpointConnectionError(
                 endpoint_url="u"
             ),
             "timeout": lambda: botocore_exc.ReadTimeoutError(endpoint_url="u"),
+            "ssl": lambda: botocore_exc.SSLError(endpoint_url="u", error="EOF"),
+            "proxy": lambda: botocore_exc.ProxyConnectionError(proxy_url="u"),
         }[error_kind]()
         rejected = error_kind in ("rejected", "param")
         io = AWSBatchIO(job_queue="q", job_definition="d")
@@ -523,8 +529,9 @@ class TestAWSBatchIO:
         io._client = mock_client
         valid_id = "12345678-1234-1234-1234-1234567890ab"
 
-        # Only a request rejected by AWS Batch is a FAILED result. Other errors
-        # raise, since the request may have been accepted or may work later.
+        # A request rejected by AWS Batch is a FAILED result. The ID is unknown if
+        # the job may have been created. Other errors raise, since the request may
+        # work later.
         mock_client.submit_job.side_effect = err
         mock_client.terminate_job.side_effect = err
         if rejected:
@@ -533,9 +540,14 @@ class TestAWSBatchIO:
             assert sub_fail.job_id is None
             assert io.cancel(valid_id).status == CancelStatus.FAILED
         else:
-            with pytest.raises(APIError, match="Failed to submit") as exc_info:
-                io.submit("echo hi")
-            assert exc_info.value.__cause__ is err
+            if error_kind in ("server", "timeout", "ssl", "proxy"):
+                result = io.submit("echo hi")
+                assert result.status == SubmissionStatus.JOB_ID_UNKNOWN
+                assert result.stderr == str(err)
+            else:
+                with pytest.raises(APIError, match="Failed to submit") as exc_info:
+                    io.submit("echo hi")
+                assert exc_info.value.__cause__ is err
             with pytest.raises(APIError, match="Failed to cancel"):
                 io.cancel(valid_id)
 
@@ -548,6 +560,38 @@ class TestAWSBatchIO:
         mock_client.list_jobs.side_effect = err
         with pytest.raises(APIError):
             io.get_jobs_list(states=[QState.RUNNING])
+
+    @pytest.mark.parametrize("mode", ["legacy", "standard"])
+    def test_submit_not_repeated_if_job_may_exist(self, monkeypatch, mode):
+        botocore_exc = pytest.importorskip("botocore.exceptions")
+        monkeypatch.setenv("AWS_ACCESS_KEY_ID", "testing")
+        monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "testing")
+        monkeypatch.setattr(time, "sleep", lambda _: None)
+
+        retries = {"mode": mode, "total_max_attempts": 3}
+        io = AWSBatchIO(
+            job_queue="q",
+            job_definition="d",
+            region_name="us-east-1",
+            client_kwargs={"config": {"retries": retries}},
+        )
+        send = MagicMock()
+        io._get_client().meta.events.register("before-send.batch.SubmitJob", send)
+
+        timeout = botocore_exc.ReadTimeoutError(endpoint_url="u")
+        server_error = MagicMock(status_code=503, headers={}, content=b"{}")
+        for effect in (timeout, [server_error]):
+            send.reset_mock()
+            send.side_effect = effect
+            assert io.submit("echo hi").status == SubmissionStatus.JOB_ID_UNKNOWN
+            assert send.call_count == 1
+
+        # AWS Batch did not get the request, so boto3 can repeat it.
+        send.reset_mock()
+        send.side_effect = botocore_exc.EndpointConnectionError(endpoint_url="u")
+        with pytest.raises(APIError):
+            io.submit("echo hi")
+        assert send.call_count == 3
 
     def test_get_jobs_list_validation_and_short_circuits(self):
         pytest.importorskip("botocore.exceptions")
