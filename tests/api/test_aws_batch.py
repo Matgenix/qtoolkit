@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import copy
 import pickle
+import re
 import time
 from unittest.mock import MagicMock
 
@@ -232,8 +233,13 @@ class TestAWSBatchIO:
         io = AWSBatchIO(job_queue="q", job_definition="d")
         io._client = MagicMock()
         io._client.submit_job.return_value = {"jobId": "x"}
-        io.submit("echo hi", options={"jobName": "relax 1/2"})
-        assert io._client.submit_job.call_args.kwargs["jobName"] == "relax_1_2"
+        names = []
+        for name in ("relax 1/2", "relax 1/2", "a" * 200):
+            io.submit("echo hi", options={"jobName": name})
+            names.append(io._client.submit_job.call_args.kwargs["jobName"])
+        assert re.fullmatch("relax_1_2-[0-9a-f]{12}", names[0])
+        assert names[0] != names[1]
+        assert re.fullmatch("a{115}-[0-9a-f]{12}", names[2])
 
     def test_missing_boto3_raises_helpful_error(self, monkeypatch):
         io = AWSBatchIO(job_queue="q", job_definition="d")
@@ -293,7 +299,7 @@ class TestAWSBatchIO:
         job = io.get_job(sub.job_id)
         assert job is not None
         assert job.job_id == sub.job_id
-        assert job.name == "phonon-run"
+        assert job.name.startswith("phonon-run-")
         assert job.queue_name == queue_name
         assert job.state == QState.DONE
         assert job.sub_state == AWSBatchState.SUCCEEDED
@@ -455,7 +461,7 @@ class TestAWSBatchIO:
         sent = mock_client.submit_job.call_args.kwargs
         assert sent["jobQueue"] == "q"
         assert sent["jobDefinition"] == "d"
-        assert sent["jobName"] == "qtoolkit-job"
+        assert sent["jobName"].startswith("qtoolkit-job-")
         assert sent["containerOverrides"]["command"] == [
             "/bin/bash",
             "-c",
@@ -479,7 +485,7 @@ class TestAWSBatchIO:
         mock_client.submit_job.return_value = {}
         result = io.submit("echo hi")
         assert result.status == SubmissionStatus.JOB_ID_UNKNOWN
-        assert io.default_job_name in result.stderr
+        assert mock_client.submit_job.call_args.kwargs["jobName"] in result.stderr
 
         io.cancel(valid_id)
         mock_client.terminate_job.assert_called_with(
@@ -580,7 +586,7 @@ class TestAWSBatchIO:
             send.side_effect = effect
             result = io.submit("echo hi", options=QCloudResources(job_name="a b"))
             assert result.status == SubmissionStatus.JOB_ID_UNKNOWN
-            assert "a_b" in result.stderr
+            assert re.search("a_b-[0-9a-f]{12} ", result.stderr)
             assert send.call_count == 1
 
         # AWS Batch did not get the request, so boto3 can repeat it.
