@@ -99,6 +99,10 @@ def _is_rejected(exc: Exception) -> bool:
     return False
 
 
+class _JobMayExistError(Exception):
+    """A submission failed, but it may have created the job."""
+
+
 def _job_may_exist(exc: Exception) -> bool:
     """Return whether a failed submission may have created the job.
 
@@ -114,13 +118,15 @@ def _job_may_exist(exc: Exception) -> bool:
 def _stop_unsafe_retry(
     response: tuple[Any, dict] | None, caught_exception: Exception | None, **kwargs: Any
 ) -> None:
-    """Raise the error of a submission that botocore must not repeat.
+    """Stop botocore from repeating a submission that may have created the job.
 
     AWS Batch does not recognize a repeated submission and creates a second job.
+    botocore calls this only after it tried to send the request, so errors while
+    it refreshes the credentials do not count.
     """
     exc = caught_exception or ClientError(response[1], "SubmitJob")
     if _job_may_exist(exc):
-        raise exc
+        raise _JobMayExistError(str(exc)) from exc
 
 
 def sanitize_job_name(name: str) -> str:
@@ -410,18 +416,25 @@ class AWSBatchIO(BaseAPISchedulerIO):
         client = self._get_client()
         try:
             response = client.submit_job(**payload)
+        except _JobMayExistError as exc:
+            return SubmissionResult(
+                status=SubmissionStatus("JOB_ID_UNKNOWN"),
+                stderr=f"The AWS Batch job {payload['jobName']} may exist: {exc}",
+            )
         except _BOTO_ERRORS as exc:
-            if _job_may_exist(exc):
-                status = SubmissionStatus("JOB_ID_UNKNOWN")
-            elif _is_rejected(exc):
-                status = SubmissionStatus("FAILED")
-            else:
+            if not _is_rejected(exc):
                 raise APIError(f"Failed to submit the AWS Batch job: {exc}") from exc
-            return SubmissionResult(status=status, stderr=str(exc))
+            return SubmissionResult(
+                status=SubmissionStatus("FAILED"),
+                stderr=str(exc),
+            )
 
         job_id = response.get("jobId")
         if not job_id:
-            return SubmissionResult(status=SubmissionStatus("JOB_ID_UNKNOWN"))
+            return SubmissionResult(
+                status=SubmissionStatus("JOB_ID_UNKNOWN"),
+                stderr=f"AWS Batch returned no ID for the job {payload['jobName']}.",
+            )
 
         return SubmissionResult(
             job_id=job_id,
