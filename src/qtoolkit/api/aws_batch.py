@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import re
 import time
+import uuid
 from typing import Any, cast
 
 from qtoolkit.api.base import BaseAPISchedulerIO
@@ -213,7 +214,8 @@ class AWSBatchIO(BaseAPISchedulerIO):
         Optional custom endpoint URL (e.g. for local testing or VPC endpoints).
     default_job_name
         Job name used when none is provided in ``options``. Every job name is
-        passed through :func:`sanitize_job_name` before submission.
+        passed through :func:`sanitize_job_name` before submission, and a random
+        suffix is added.
     shell_cmd
         Shell that runs the commands, see
         :class:`~qtoolkit.api.base.BaseAPISchedulerIO`.
@@ -384,7 +386,9 @@ class AWSBatchIO(BaseAPISchedulerIO):
             if not payload[key]:
                 raise ValueError(f"{key} must be set on AWSBatchIO or in options.")
         job_name = (payload.get("jobName") or "").strip() or self.default_job_name
-        payload["jobName"] = sanitize_job_name(job_name)
+        # The suffix identifies the job if the submission returns no ID.
+        name = sanitize_job_name(job_name)[:115]
+        payload["jobName"] = f"{name}-{uuid.uuid4().hex[:12]}"
 
         for incompatible_key in _INCOMPATIBLE_OVERRIDE_KEYS:
             if payload.get(incompatible_key) is not None:
