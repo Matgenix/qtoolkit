@@ -88,8 +88,8 @@ _LIST_KEYS = {"taskGroups": None, "runnables": None, "instances": None}
 def _check_names(message: dict[str, Any], descriptor: Any) -> None:
     """Raise a ``ParseError`` for a name such as ``task_count``.
 
-    The client accepts it, but :func:`_merge_job` does not merge ``task_count``
-    with ``taskCount``.
+    The client accepts it, but :func:`~qtoolkit.api.base.merge_job` does not
+    merge ``task_count`` with ``taskCount``.
     """
     fields = {field.json_name: field for field in descriptor.fields}
     for name, value in message.items():

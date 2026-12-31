@@ -7,7 +7,6 @@ from unittest.mock import DEFAULT, MagicMock
 import pytest
 
 from qtoolkit.api import GCPBatchIO, GCPBatchState, api_scheduler_mapping
-from qtoolkit.api.base import generate_job_id
 from qtoolkit.core.data_objects import (
     CancelStatus,
     QCloudResources,
@@ -118,15 +117,6 @@ class TestGCPBatchIO:
         io = GCPBatchIO(project_id="p", region="r")
         io._client = object()
         assert pickle.loads(pickle.dumps(io))._client is None  # noqa: S301
-
-    def test_generate_job_id(self):
-        assert generate_job_id("Phonon static 1/4").startswith("phonon-static-1-4-")
-        assert generate_job_id("2D relax").startswith("job-2d-relax-")
-        assert generate_job_id("__").startswith("job-")
-        assert generate_job_id("a") != generate_job_id("a")
-        io = GCPBatchIO(project_id="p", region="r")
-        for name in ("Phonon static 1/4", "__", "a" * 49 + "-b", "x" * 200):
-            assert io.is_valid_job_id(generate_job_id(name))
 
     def test_submit(self, batch_io):
         resources = QCloudResources(

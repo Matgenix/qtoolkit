@@ -6,7 +6,8 @@ import threading
 
 import pytest
 
-from qtoolkit.api.base import BaseAPISchedulerIO
+from qtoolkit.api import GCPBatchIO, KubernetesIO
+from qtoolkit.api.base import BaseAPISchedulerIO, generate_job_id
 from qtoolkit.core.data_objects import (
     CancelResult,
     CancelStatus,
@@ -231,3 +232,13 @@ class TestBaseAPISchedulerIO:
             DummyAPISchedulerIO().submit(
                 "echo hi", options=QCloudResources(max_retries=0)
             )
+
+
+def test_generate_job_id():
+    assert generate_job_id("Phonon static 1/4").startswith("phonon-static-1-4-")
+    assert generate_job_id("2D relax").startswith("job-2d-relax-")
+    assert generate_job_id("__").startswith("job-")
+    assert generate_job_id("a") != generate_job_id("a")
+    for io in (GCPBatchIO(project_id="p", region="r"), KubernetesIO()):
+        for name in ("Phonon static 1/4", "__", "a" * 49 + "-b", "x" * 200):
+            assert io.is_valid_job_id(generate_job_id(name))

@@ -29,6 +29,7 @@ TEMPLATE = {
                     {
                         "name": "job",
                         "image": "python:3.12-slim",
+                        "args": ["python", "-V"],
                         "env": [
                             {"name": "A", "value": "1"},
                             {"name": "B", "value": "2"},
@@ -51,6 +52,9 @@ def kubernetes_io():
     pytest.importorskip("kubernetes")
     io = KubernetesIO(namespace="jobs", job_template=TEMPLATE)
     io._client = MagicMock()
+    io._client.create_namespaced_job.side_effect = lambda _namespace, job, **_: (
+        MagicMock(data=job["metadata"]["name"].encode())
+    )
     return io
 
 
@@ -129,7 +133,7 @@ class TestKubernetesIO:
         assert container["image"] == "python:3.12-slim"
         assert container["args"] == ["/bin/bash", "-c", "cd /tmp\necho $$B"]
         assert container["resources"] == {
-            "requests": {"cpu": "500m", "memory": "1024Mi"},
+            "requests": {"cpu": "500m", "memory": "1024Mi", "nvidia.com/gpu": "1"},
             "limits": {"memory": "1024Mi", "nvidia.com/gpu": "1"},
         }
         assert container["env"] == [
@@ -146,7 +150,8 @@ class TestKubernetesIO:
 
     def test_scheduler_kwargs(self, kubernetes_io):
         container = {
-            "volumeMounts": [{"name": "shm", "mountPath": "/dev/shm"}]  # noqa: S108
+            "env": [{"name": "B", "value": "4"}],
+            "volumeMounts": [{"name": "shm", "mountPath": "/dev/shm"}],  # noqa: S108
         }
         pod_spec = {
             "nodeSelector": {"machine": "large"},
@@ -154,7 +159,9 @@ class TestKubernetesIO:
             "volumes": [{"name": "shm", "emptyDir": {"medium": "Memory"}}],
         }
         resources = QCloudResources(
-            vcpus=60, scheduler_kwargs={"spec": {"template": {"spec": pod_spec}}}
+            vcpus=60,
+            environment={"B": 3},
+            scheduler_kwargs={"spec": {"template": {"spec": pod_spec}}},
         )
         kubernetes_io.submit("ls", options=resources)
         _, job = kubernetes_io._client.create_namespaced_job.call_args.args
@@ -163,13 +170,20 @@ class TestKubernetesIO:
         assert [volume["name"] for volume in pod_spec["volumes"]] == ["jfr", "shm"]
         container = pod_spec["containers"][0]
         assert container["resources"]["requests"] == {"cpu": "60000m"}
+        assert container["env"][1] == {"name": "B", "value": "4"}
         assert [mount["name"] for mount in container["volumeMounts"]] == ["jfr", "shm"]
 
     def test_submit_invalid_options(self, kubernetes_io):
         with pytest.raises(UnsupportedResourcesError, match="queue_name"):
             kubernetes_io.submit("ls", options=QCloudResources(queue_name="q"))
-        with pytest.raises(ValueError, match="one pod only"):
-            kubernetes_io.submit("ls", options={"spec": {"parallelism": 2}})
+        for key in ("parallelism", "completions"):
+            with pytest.raises(ValueError, match="one pod only"):
+                kubernetes_io.submit("ls", options={"spec": {key: 2}})
+        pod_spec = {"containers": [{"args": ["ls"]}]}
+        with pytest.raises(ValueError, match="not both"):
+            kubernetes_io.submit(
+                "ls", options={"spec": {"template": {"spec": pod_spec}}}
+            )
         with pytest.raises(ValueError, match="Set one container"):
             KubernetesIO().submit("ls")
         kubernetes_io._client.create_namespaced_job.assert_not_called()
@@ -204,10 +218,55 @@ class TestKubernetesIO:
             assert result.job_id == create.call_args.args[1]["metadata"]["name"]
             assert "error" in result.stderr
         no_connection = NewConnectionError(None, "error")
-        for exc in (api_error(401), MaxRetryError(None, "url", no_connection)):
+        for exc in (
+            api_error(401),
+            api_error(429),
+            MaxRetryError(None, "url", no_connection),
+        ):
             create.side_effect = exc
             with pytest.raises(APIError, match="error"):
                 kubernetes_io.submit("ls")
+
+    def test_repeated_requests(self, monkeypatch):
+        pytest.importorskip("kubernetes")
+        from kubernetes import config
+        from urllib3 import HTTPConnectionPool, HTTPResponse
+        from urllib3.exceptions import NewConnectionError, ReadTimeoutError, SSLError
+
+        def load_config(context, client_configuration):
+            client_configuration.host = "http://localhost"
+            client_configuration.proxy = None
+            client_configuration.api_key = {"authorization": "Bearer token"}
+
+        # The real client with its retries. Only the HTTP requests are replaced.
+        send = MagicMock()
+        monkeypatch.setattr(config, "load_kube_config", load_config)
+        monkeypatch.setattr(HTTPConnectionPool, "_make_request", send)
+        io = KubernetesIO(job_template=TEMPLATE)
+        # not sent again, since the first request may have created the job
+        for effect in (
+            ReadTimeoutError(None, "url", "error"),
+            SSLError("error"),
+            [HTTPResponse(b"error", status=503)],
+            [HTTPResponse(b"no job", status=201)],
+        ):
+            send.reset_mock()
+            send.side_effect = effect
+            assert io.submit("ls").status == SubmissionStatus.JOB_ID_UNKNOWN
+            assert send.call_count == 1
+        # Kubernetes did not get the request
+        send.reset_mock()
+        send.side_effect = NewConnectionError(None, "error")
+        with pytest.raises(APIError):
+            io.submit("ls")
+        assert send.call_count == 4
+
+        send.side_effect = [HTTPResponse(status=503), HTTPResponse(b"{}", status=200)]
+        assert io.cancel("relax-1").status == CancelStatus.SUCCESSFUL
+        # the error of Kubernetes is kept after the last try
+        send.side_effect = lambda *_, **__: HTTPResponse(b"overloaded", status=503)
+        with pytest.raises(APIError, match="overloaded"):
+            io.cancel("relax-1")
 
     def test_cancel(self, kubernetes_io):
         delete = kubernetes_io._client.delete_namespaced_job
@@ -299,8 +358,6 @@ class TestKubernetesIO:
         assert io._get_client() is io._get_client()
         load_config.assert_called_once()
         assert load_config.call_args.kwargs["context"] == "my-cluster"
-        # a request that may have created a job is not sent again
-        assert io._client.api_client.configuration.retries.other == 0
 
         # the command that gets the token failed
         load_config.side_effect = None

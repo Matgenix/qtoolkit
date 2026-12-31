@@ -72,6 +72,12 @@ def _escape(value: str) -> str:
     return value.replace("$", "$$")
 
 
+def _get_containers(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the containers of a job, or an empty list if it has none."""
+    pod_template = job.get("spec", {}).get("template", {})
+    return pod_template.get("spec", {}).get("containers") or []
+
+
 class KubernetesIO(BaseAPISchedulerIO):
     """Scheduler IO for single-pod Kubernetes Jobs.
 
@@ -95,21 +101,29 @@ class KubernetesIO(BaseAPISchedulerIO):
         }
 
     The client uses the kubeconfig files set in ``KUBECONFIG``, or
-    ``~/.kube/config``.
+    ``~/.kube/config``. See
+    https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/.
 
     The job ID is the name of the Job. It is the job name, changed to the format
     of :func:`~qtoolkit.api.base.generate_job_id`, with a random suffix.
 
     :meth:`submit` with ``commands=None`` does not set the ``args`` of the
-    container, so the job runs the command of the template or of the image.
+    container, so the job runs the command of the options, the template, or the
+    image.
 
     ``vcpus`` is the CPU request of the container, without a limit. ``memory`` is
-    its request and its limit. ``gpus`` is the limit of ``nvidia.com/gpu``.
+    its request and its limit. ``gpus`` is the request and the limit of
+    ``nvidia.com/gpu``.
+
     ``time_limit`` is the ``activeDeadlineSeconds`` of the pod. It includes the
-    download of the image, but not the time spent waiting for a node. With the
-    ``restartPolicy`` ``Never``, each retry has the full time limit.
+    download of the image, but not the time spent waiting for a node. Without a
+    time limit, a job whose image cannot be downloaded stays ``QUEUED`` and keeps
+    its node.
+
     ``max_retries`` is the ``backoffLimit`` of the Job. If it is not set here or
-    in the template, Kubernetes uses 6 retries.
+    in the template, Kubernetes uses 6 retries. A job that reached its time limit
+    is also retried, unless the ``podFailurePolicy`` of the template ends it. With
+    the ``restartPolicy`` ``Never``, each retry has the full time limit.
 
     :meth:`cancel` deletes the Job and its pod.
 
@@ -169,7 +183,10 @@ class KubernetesIO(BaseAPISchedulerIO):
         configuration = client.Configuration()
         # By default, a request is sent again after SSL and proxy errors. The second
         # answer then hides that the first request may have created the job.
-        configuration.retries = Retry(3, other=0)
+        # A request that does not create a job is sent again after a server error.
+        configuration.retries = Retry(
+            3, other=0, status_forcelist=(500, 502, 503, 504), raise_on_status=False
+        )
         try:
             config.load_kube_config(
                 context=self.context, client_configuration=configuration
@@ -212,8 +229,8 @@ class KubernetesIO(BaseAPISchedulerIO):
         if resources.memory is not None:
             requests["memory"] = limits["memory"] = f"{resources.memory}Mi"
         if resources.gpus is not None:
-            limits["nvidia.com/gpu"] = str(resources.gpus)
-        if requests or limits:
+            requests["nvidia.com/gpu"] = limits["nvidia.com/gpu"] = str(resources.gpus)
+        if requests:
             container["resources"] = {"requests": requests, "limits": limits}
         if resources.environment:
             container["env"] = [
@@ -244,12 +261,16 @@ class KubernetesIO(BaseAPISchedulerIO):
         spec = payload.get("spec", {})
         if spec.get("parallelism", 1) != 1 or spec.get("completions", 1) != 1:
             raise ValueError("KubernetesIO submits jobs with one pod only.")
-        containers = spec.get("template", {}).get("spec", {}).get("containers") or []
-        if len(containers) != 1:
+        if len(_get_containers(payload)) != 1:
             raise ValueError(
                 "Set one container in the job_template of KubernetesIO or in options."
             )
         if commands is not None:
+            if any("args" in container for container in _get_containers(options)):
+                raise ValueError(
+                    "Pass the command either as commands or as args of the "
+                    "container in the options, not both."
+                )
             container = {
                 "args": [_escape(arg) for arg in self.format_command(commands)]
             }
@@ -261,12 +282,15 @@ class KubernetesIO(BaseAPISchedulerIO):
 
         client = self._get_client()
         try:
-            client.create_namespaced_job(
+            # The client does not parse the answer of a successful request. An
+            # unreadable answer then does not raise a ValueError.
+            answer = client.create_namespaced_job(
                 self.namespace,
                 payload,
                 field_validation="Strict",
                 _request_timeout=_REQUEST_TIMEOUT,
-            )
+                _preload_content=False,
+            ).data
         except _KUBERNETES_ERRORS as exc:
             if _is_rejected(exc):
                 return SubmissionResult(
@@ -279,6 +303,12 @@ class KubernetesIO(BaseAPISchedulerIO):
                     stderr=str(exc),
                 )
             raise APIError(f"Failed to submit the Kubernetes Job: {exc}") from exc
+        if job_id.encode() not in answer:
+            return SubmissionResult(
+                job_id=job_id,
+                status=SubmissionStatus("JOB_ID_UNKNOWN"),
+                stderr=f"The answer of Kubernetes does not contain the Job {job_id}.",
+            )
         return SubmissionResult(job_id=job_id, status=SubmissionStatus("SUCCESSFUL"))
 
     def _cancel(self, job_id: str, reason: str | None = None) -> CancelResult:
