@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pickle
 import sys
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock
 
 import pytest
 
@@ -193,14 +193,19 @@ class TestGCPBatchIO:
         script = {"taskGroups": [{"taskSpec": {"runnables": [{"script": {}}] * 2}}]}
         with pytest.raises(ValueError, match="one runnable with a container"):
             batch_io.submit("ls", options=script)
+        runnable = {"container": {"commands": ["ls"]}}
+        command = {"taskGroups": [{"taskSpec": {"runnables": [runnable]}}]}
+        with pytest.raises(ValueError, match="not both"):
+            batch_io.submit("ls", options=command)
         with pytest.raises(ValueError, match="one task group"):
             GCPBatchIO(project_id="p", region="r").submit("ls")
         batch_io._client.create_job.assert_not_called()
 
-        # an unknown key is found before the request is sent
-        result = batch_io.submit("ls", options={"wrong": 1})
-        assert result.status == SubmissionStatus.FAILED
-        assert "wrong" in result.stderr
+        # a wrong key is found before the request is sent
+        for key in ("wrong", "task_count"):
+            result = batch_io.submit("ls", options={"taskGroups": [{key: 5}]})
+            assert result.status == SubmissionStatus.FAILED
+            assert key in result.stderr
         batch_io._client.create_job.assert_not_called()
 
     def test_submit_errors(self, batch_io):
@@ -246,13 +251,33 @@ class TestGCPBatchIO:
         batch_io._client.get_job.side_effect = PermissionDenied("not allowed")
         assert batch_io.submit("ls").status == SubmissionStatus.SUCCESSFUL
 
+    def test_repeated_requests(self, batch_io, monkeypatch):
+        from google.api_core.exceptions import NotFound, ServiceUnavailable
+        from google.auth.credentials import AnonymousCredentials
+        from google.cloud import batch_v1
+
+        # The real client with its retries. Only the gRPC calls are replaced.
+        transport = batch_v1.BatchServiceClient.get_transport_class()
+        for method, effect in {
+            "get_job": NotFound("no job"),
+            "create_job": [ServiceUnavailable("connection lost"), None],
+            "cancel_job": [ServiceUnavailable("try later"), DEFAULT],
+        }.items():
+            monkeypatch.setattr(transport, method, MagicMock(side_effect=effect))
+        batch_io._client = batch_v1.BatchServiceClient(
+            credentials=AnonymousCredentials()
+        )
+        # not sent again, since the first request may have created the job
+        assert batch_io.submit("ls").status == SubmissionStatus.JOB_ID_UNKNOWN
+        assert transport.create_job.call_count == 1
+        assert batch_io.cancel("relax-1").status == CancelStatus.SUCCESSFUL
+
     def test_cancel(self, batch_io):
         from google.api_core.exceptions import NotFound, ServiceUnavailable
 
         assert batch_io.cancel("relax-1").status == CancelStatus.SUCCESSFUL
-        batch_io._client.cancel_job.assert_called_once_with(
-            name=f"{PARENT}/jobs/relax-1"
-        )
+        kwargs = batch_io._client.cancel_job.call_args.kwargs
+        assert kwargs["name"] == f"{PARENT}/jobs/relax-1"
         batch_io._client.cancel_job.side_effect = NotFound("no job")
         assert batch_io.cancel("relax-1").status == CancelStatus.FAILED
         batch_io._client.cancel_job.side_effect = ServiceUnavailable("try later")
@@ -288,6 +313,10 @@ class TestGCPBatchIO:
         assert job.state == QState.UNDETERMINED
         assert job.sub_state is job.state_reason is None
         assert job.info.cpus is job.info.memory is job.info.time_limit is None
+
+        # a state that the client does not know
+        batch_io._client.get_job.return_value = make_job(99)
+        assert batch_io.get_job("relax-1").state == QState.UNDETERMINED
 
         batch_io._client.get_job.side_effect = NotFound("no job")
         assert batch_io.get_job("relax-1") is None

@@ -31,7 +31,9 @@ try:
         NotFound,
         ServerError,
     )
+    from google.api_core.retry import Retry
     from google.auth.exceptions import GoogleAuthError
+    from google.protobuf.json_format import ParseError  # type: ignore
 
     _GCP_ERRORS: tuple[type[Exception], ...] = (GoogleAPIError, GoogleAuthError)
     # A rejected request did not change anything and fails again if repeated
@@ -123,16 +125,40 @@ def _merge_job(base: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
+def _check_names(message: dict[str, Any], descriptor: Any) -> None:
+    """Raise a ``ParseError`` for a name such as ``task_count``.
+
+    The client accepts it, but :func:`_merge_job` does not merge ``task_count``
+    with ``taskCount``.
+    """
+    fields = {field.json_name: field for field in descriptor.fields}
+    for name, value in message.items():
+        if name not in fields:
+            json_name = descriptor.fields_by_name[name].json_name
+            raise ParseError(f"Use the name {json_name} instead of {name}.")
+        field = fields[name]
+        # The keys of a map, for example of the labels, are chosen by the user.
+        if field.message_type and not field.message_type.GetOptions().map_entry:
+            for item in value if isinstance(value, list) else [value]:
+                if isinstance(item, dict):
+                    _check_names(item, field.message_type)
+
+
+def _get_runnables(job: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return the runnables of the first task group, or an empty list."""
+    task_groups = job.get("taskGroups") or [{}]
+    return task_groups[0].get("taskSpec", {}).get("runnables") or []
+
+
 class GCPBatchIO(BaseAPISchedulerIO):
     """Scheduler IO for single Google Cloud Batch container jobs.
 
     Google Cloud Batch has no job queues and no job definitions. Each request
     describes the whole job, so the image, the machine type, the GPUs, the
     provisioning model (Spot or standard), and the volumes are set in
-    ``job_template``. The
-    options of a job are merged into it: dicts key by key, and ``taskGroups``,
-    ``runnables``, and ``instances`` item by item if both have a single item.
-    Other lists are replaced. For example, this ``scheduler_kwargs`` of
+    ``job_template``. The options of a job are merged into it: dicts key by key,
+    and ``taskGroups``, ``runnables``, and ``instances`` item by item if both have
+    a single item. Other lists are replaced. For example, this ``scheduler_kwargs`` of
     :class:`~qtoolkit.QCloudResources` runs one job on a standard VM if the
     template uses Spot VMs::
 
@@ -148,8 +174,16 @@ class GCPBatchIO(BaseAPISchedulerIO):
     :func:`generate_job_id`, with a random suffix. A ``jobId`` in the options is
     used as the job name.
 
+    ``vcpus`` and ``memory`` do not change a ``machineType`` set in
+    ``job_template``. This machine type must have enough vCPUs and memory for the
+    job.
+
+    ``max_retries`` is the ``maxRetryCount`` of the task. The
+    ``lifecyclePolicies`` of the template are kept. Without them, every failure
+    counts for the retries, also if the job reached its ``time_limit``.
+
     :meth:`submit` with ``commands=None`` does not set the container command,
-    so the job runs the ``commands`` of the template or of the image.
+    so the job runs the ``commands`` of the options, the template, or the image.
 
     Parameters
     ----------
@@ -264,13 +298,20 @@ class GCPBatchIO(BaseAPISchedulerIO):
             raise ValueError(
                 "GCPBatchIO submits jobs with one task group and one task only."
             )
-        runnables = task_groups[0].get("taskSpec", {}).get("runnables") or []
+        runnables = _get_runnables(payload)
         if len(runnables) != 1 or "container" not in runnables[0]:
             raise ValueError(
                 "Set one runnable with a container in the job_template of GCPBatchIO "
                 "or in options."
             )
         if commands is not None:
+            if any(
+                "commands" in r.get("container", {}) for r in _get_runnables(options)
+            ):
+                raise ValueError(
+                    "Pass the command either as commands or as commands of the "
+                    "container in the options, not both."
+                )
             command = {"container": {"commands": self.format_command(commands)}}
             payload = _merge_job(
                 payload, {"taskGroups": [{"taskSpec": {"runnables": [command]}}]}
@@ -278,7 +319,6 @@ class GCPBatchIO(BaseAPISchedulerIO):
 
         client = self._get_client()
         from google.cloud import batch_v1
-        from google.protobuf.json_format import ParseError  # type: ignore
 
         # If the answer is lost, create_job raises the same error as without a
         # connection or with expired credentials. This request finds the last two
@@ -294,6 +334,7 @@ class GCPBatchIO(BaseAPISchedulerIO):
 
         try:
             job = batch_v1.Job.from_json(json.dumps(payload))
+            _check_names(payload, batch_v1.Job.pb(job).DESCRIPTOR)
             client.create_job(parent=self._parent, job=job, job_id=job_id)
         except (ParseError, *_REJECTED_ERRORS) as exc:
             return SubmissionResult(status=SubmissionStatus("FAILED"), stderr=str(exc))
@@ -313,7 +354,10 @@ class GCPBatchIO(BaseAPISchedulerIO):
         """Cancel a job. ``reason`` is not used, since the API does not take it."""
         client = self._get_client()
         try:
-            client.cancel_job(name=f"{self._parent}/jobs/{job_id}")
+            # The client repeats get_job and list_jobs by default, but not cancel_job.
+            client.cancel_job(
+                name=f"{self._parent}/jobs/{job_id}", retry=Retry(timeout=60)
+            )
         except _REJECTED_ERRORS as exc:
             return CancelResult(
                 job_id=job_id, status=CancelStatus("FAILED"), stderr=str(exc)
@@ -348,7 +392,7 @@ class GCPBatchIO(BaseAPISchedulerIO):
             )
 
         if job_ids is not None:
-            # The API has no request for the details of several jobs.
+            # The API has no request that takes a list of job IDs.
             found = [self._get_job(job_id) for job_id in dict.fromkeys(job_ids)]
             jobs = [job for job in found if job is not None]
         else:
@@ -373,7 +417,10 @@ class GCPBatchIO(BaseAPISchedulerIO):
         """Convert a ``google.cloud.batch_v1.Job`` to a ``QJob``."""
         job_id = raw.name.rsplit("/", 1)[-1]
         try:
-            sub_state: GCPBatchState | None = GCPBatchState(raw.status.state.name)
+            sub_state: GCPBatchState | None = GCPBatchState(
+                # The client returns an int for a state that it does not know.
+                getattr(raw.status.state, "name", None)
+            )
             state = sub_state.qstate
         except ValueError:
             sub_state = None
