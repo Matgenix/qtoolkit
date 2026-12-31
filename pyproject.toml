@@ -38,6 +38,7 @@ tests = [
     "moto >= 5.0.20",
 ]
 aws = ["boto3 >= 1.35.0"]
+gcp = ["google-cloud-batch >= 0.17.34"]
 maintain = ["git-changelog>=0.6"]
 docs = [
     "ipython >= 7.0, != 8.1.0 ",
